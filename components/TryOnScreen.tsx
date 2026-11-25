@@ -2,6 +2,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Lens } from '../types';
 import { LENSES } from '../constants';
+import { CAMERA_PROBLEM_TEXT, CameraProblem, cameraProblemFromError, cameraUnavailable } from './camera-problem';
 import {
   EyeMeasurement,
   EyeState,
@@ -73,7 +74,11 @@ interface TryOnScreenProps {
 const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, lenses = LENSES }) => {
   const [currentLens, setCurrentLens] = useState<Lens>(initialLens);
   const currentLensRef = useRef(initialLens); // Ref to hold the latest lens for the animation loop
-  const [cameraState, setCameraState] = useState<'LOADING' | 'READY' | 'ERROR' | 'PERMISSION_DENIED'>('LOADING');
+  const [cameraState, setCameraState] = useState<'LOADING' | 'READY' | 'ERROR'>('LOADING');
+  // Why the camera did not start, shown instead of a black screen; «Try again» bumps attempt to start over
+  const [problem, setProblem] = useState<CameraProblem>('UNKNOWN');
+  const [attempt, setAttempt] = useState(0);
+  const [linkCopied, setLinkCopied] = useState(false);
   const [trackingStatus, setTrackingStatus] = useState<'SEARCHING' | 'LOCKED'>('SEARCHING');
   const [hint, setHint] = useState<QualityIssue | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
@@ -123,21 +128,30 @@ const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, le
 
     const startApp = async () => {
       const video = videoRef.current;
-      if (!video || !navigator.mediaDevices?.getUserMedia) {
+      const unavailable = cameraUnavailable(navigator.userAgent, !!navigator.mediaDevices?.getUserMedia);
+      if (!video || unavailable) {
+        setProblem(unavailable ?? 'UNKNOWN');
         setCameraState('ERROR');
         return;
       }
+      setCameraState('LOADING');
 
       // Load the model (in a worker when possible) while the user answers the camera prompt
       const detectorPromise = createFaceDetector();
       detectorPromise.then(d => (cancelled ? d.close() : (detector = d)), () => {});
 
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          // 1080p where the camera has it: more pixels across the iris and sharper photos
-          video: { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
-        });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            // 1080p where the camera has it: more pixels across the iris and sharper photos
+            video: { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+          });
+        } catch (first: any) {
+          // Some cameras and drivers refuse the size or front-camera request: any camera is better than none
+          if (first?.name !== 'OverconstrainedError' && first?.name !== 'NotFoundError' && first?.name !== 'NotReadableError') throw first;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+        }
         if (cancelled) return;
         video.srcObject = stream;
         await video.play();
@@ -146,7 +160,8 @@ const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, le
       } catch (e: any) {
         if (cancelled) return;
         console.error('Camera Error:', e);
-        setCameraState(e?.name === 'NotAllowedError' ? 'PERMISSION_DENIED' : 'ERROR');
+        setProblem(cameraProblemFromError(e, navigator.userAgent));
+        setCameraState('ERROR');
         return;
       }
 
@@ -156,6 +171,8 @@ const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, le
       } catch (e) {
         if (!cancelled) {
           console.error('Face tracking failed to load:', e);
+          stream?.getTracks().forEach(track => track.stop());
+          setProblem('UNKNOWN');
           setCameraState('ERROR');
         }
         return;
@@ -185,7 +202,7 @@ const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, le
       stream?.getTracks().forEach(track => track.stop());
       detector?.close();
     };
-  }, []);
+  }, [attempt]);
 
     // --- CAPTURE LOGIC ---
   useEffect(() => {
@@ -393,15 +410,24 @@ const TryOnScreen: React.FC<TryOnScreenProps> = ({ lens: initialLens, onBack, le
                <p className="text-xs font-bold tracking-widest">INITIALIZING AI VISION...</p>
            </div>
         )}
-        {cameraState === 'PERMISSION_DENIED' && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center z-50 bg-luxury-black/95 text-center p-8 animate-in fade-in">
-                <span className="material-symbols-outlined text-6xl text-red-500/80 mb-6">videocam_off</span>
-                <h2 className="text-luxury-gold text-2xl font-serif font-bold mb-3">Camera Access Needed</h2>
-                <p className="text-white/60 text-sm mb-8 leading-relaxed max-w-xs mx-auto">
-                    BETO requires camera access. Please enable permissions and try again.
-                </p>
-                <button onClick={() => window.location.reload()} className="gold-gradient text-luxury-black font-bold py-4 px-10 rounded-xl uppercase tracking-widest shadow-lg hover:scale-105 transition-transform">Try Again</button>
-                <button onClick={onBack} className="mt-6 text-white/40 text-xs font-bold uppercase tracking-widest hover:text-white">Return Home</button>
+        {cameraState === 'ERROR' && (
+            <div dir="rtl" className="absolute inset-0 flex flex-col items-center justify-center z-50 bg-luxury-black/95 text-center p-8 animate-in fade-in">
+                <span className="material-symbols-outlined text-6xl text-red-500/80 mb-6">{CAMERA_PROBLEM_TEXT[problem].icon}</span>
+                <h2 className="text-luxury-gold text-2xl font-bold mb-3">{CAMERA_PROBLEM_TEXT[problem].title}</h2>
+                <p className="text-white/70 text-sm mb-8 leading-relaxed max-w-xs mx-auto">{CAMERA_PROBLEM_TEXT[problem].body}</p>
+                {problem === 'IN_APP' ? (
+                  <button
+                    onClick={() => {
+                      const done = () => setLinkCopied(true);
+                      navigator.clipboard?.writeText(window.location.href).then(done, () => window.prompt('انسخي الرابط:', window.location.href));
+                    }}
+                    className="gold-gradient text-luxury-black font-bold py-4 px-10 rounded-xl tracking-wide shadow-lg hover:scale-105 transition-transform">
+                    {linkCopied ? 'تم نسخ الرابط' : 'نسخ الرابط'}
+                  </button>
+                ) : problem !== 'UNSUPPORTED' && (
+                  <button onClick={() => setAttempt(n => n + 1)} className="gold-gradient text-luxury-black font-bold py-4 px-10 rounded-xl tracking-wide shadow-lg hover:scale-105 transition-transform">حاولي مرة ثانية</button>
+                )}
+                <button onClick={onBack} className="mt-6 text-white/50 text-xs font-bold tracking-widest hover:text-white">رجوع</button>
             </div>
         )}
         {cameraState === 'READY' && trackingStatus === 'SEARCHING' && (

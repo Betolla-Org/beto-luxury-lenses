@@ -42,6 +42,8 @@ const App: React.FC = () => {
 
   const handleSelectLens = (lens: Lens) => {
     setSelectedLens(lens);
+    // Opened from the home page: no collection was picked, so back goes home
+    if (view !== 'COLLECTION') setSelectedCollection(null);
     setView('TRY_ON');
   };
 
@@ -54,7 +56,7 @@ const App: React.FC = () => {
     if (view === 'COLLECTION') {
       setView('HOME');
     } else if (view === 'TRY_ON') {
-      setView('COLLECTION');
+      setView(selectedCollection ? 'COLLECTION' : 'HOME');
     } else {
       setView('HOME');
     }
